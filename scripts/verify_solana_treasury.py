@@ -77,23 +77,55 @@ def get_token_accounts(rpc_url: str, wallet: str, mint: str | None = None) -> li
     return accounts
 
 
+MAX_SUPPORTED_TX_VERSION = 1
+
+
 def get_signature_status(rpc_url: str, signature: str) -> dict[str, Any]:
+    """Signature status first, then the full transaction as detail.
+
+    The status is the proven part and must never be destroyed by a failure
+    to decode the detail. Nodes reject versioned transactions unless they
+    are told a high enough maxSupportedTransactionVersion: passing 0 fails
+    on any version 1 transaction, which is why --signature used to exit 1.
+    Try the current version, fall back to legacy, and if both fail keep the
+    status and mark the detail explicitly unverified.
+    """
     status = rpc_call(
         rpc_url,
         "getSignatureStatuses",
         [[signature], {"searchTransactionHistory": True}],
     )
-    tx = rpc_call(
-        rpc_url,
-        "getTransaction",
-        [signature, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
-    )
     value = (status.get("value") or [None])[0]
-    return {
-        "signature": signature,
-        "status": value,
-        "transaction": tx,
-    }
+
+    out: dict[str, Any] = {"signature": signature, "status": value}
+
+    tx = None
+    tx_error = None
+    for version in (MAX_SUPPORTED_TX_VERSION, 0):
+        try:
+            tx = rpc_call(
+                rpc_url,
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "maxSupportedTransactionVersion": version,
+                    },
+                ],
+            )
+            break
+        except Exception as exc:  # noqa: BLE001
+            tx_error = str(exc)
+
+    if tx is not None:
+        out["transaction"] = tx
+    else:
+        # Keep what IS proven. Mark the detail unverified rather than
+        # losing the status or implying the lookup succeeded.
+        out["transaction"] = None
+        out["transaction_detail_unavailable"] = tx_error
+    return out
 
 
 def main() -> int:
